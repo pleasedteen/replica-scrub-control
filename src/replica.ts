@@ -24,6 +24,23 @@ export interface ReplicaReadResult {
   startedAt: number;
   /** True when the op was refused because the patrol guard was closed. */
   skipped: boolean;
+  /**
+   * Directory generation the read was issued against. A retarget bumps it; a
+   * result carrying an older generation belongs to the removed disk and must
+   * be discarded rather than used for verification or repair.
+   */
+  generation: number;
+}
+
+/** Result of an online disk retarget (swap). */
+export interface RetargetResult {
+  previousDir: string;
+  dir: string;
+  generation: number;
+  /** Foreground operations drained before the switch. */
+  drained: boolean;
+  /** Delayed reads on the old disk that were released early. */
+  cancelledDelays: number;
 }
 
 export interface ReadOptions {
@@ -67,14 +84,41 @@ export class Replica {
   private patrolGuard: (() => boolean) | null = null;
   private patrolWritesPending = 0;
 
+  /** Current data directory; changes on an online retarget (swap). */
+  private currentDir: string;
+  /** Bumped on every retarget. Reads tag their result with it. */
+  private generation = 0;
+  /**
+   * In-flight foreground ops per generation. A retarget drains them so it can
+   * report exactly when the old disk is idle and safe to remove.
+   */
+  private readonly fgInFlight = new Map<number, number>();
+  /** Delayed reads held on the old disk; a retarget releases them at once. */
+  private readonly delayReleases = new Set<() => void>();
+  /** Waiters woken when the generation changes (see `whenGenerationChanges`). */
+  private readonly generationWaiters = new Set<() => void>();
+  /** Retargets serialize so two swaps cannot interleave. */
+  private retargeting: Promise<void> = Promise.resolve();
+
   constructor(
     readonly id: ReplicaId,
-    private readonly dir: string,
+    dir: string,
     private readonly metrics: ReplicaMetrics,
-  ) {}
+  ) {
+    this.currentDir = dir;
+  }
+
+  get dir(): string {
+    return this.currentDir;
+  }
 
   async init(): Promise<void> {
-    await mkdir(this.dir, { recursive: true });
+    await mkdir(this.currentDir, { recursive: true });
+  }
+
+  /** Current directory generation. */
+  get currentGeneration(): number {
+    return this.generation;
   }
 
   /** Installed by the patrol. Returns false when patrol work must halt. */
@@ -87,8 +131,100 @@ export class Replica {
     return this.patrolWritesPending;
   }
 
+  /** Foreground operations (reads/writes) currently in flight. */
+  get pendingForegroundOps(): number {
+    let n = 0;
+    for (const v of this.fgInFlight.values()) n += v;
+    return n;
+  }
+
   private guardOpen(): boolean {
     return this.patrolGuard === null || this.patrolGuard();
+  }
+
+  private trackForeground(generation: number, delta: 1 | -1): void {
+    const next = (this.fgInFlight.get(generation) ?? 0) + delta;
+    if (next > 0) this.fgInFlight.set(generation, next);
+    else this.fgInFlight.delete(generation);
+  }
+
+  /**
+   * Watch for the directory generation to move away from `generation`.
+   * Returns a promise plus a `stop` that deregisters the waiter. This is a
+   * local notification, not a medium operation, so the patrol can use it to
+   * abandon a read whose disk was swapped out without touching the new disk.
+   */
+  watchGeneration(generation: number): { promise: Promise<void>; stop: () => void } {
+    if (this.generation !== generation) {
+      return { promise: Promise.resolve(), stop: () => undefined };
+    }
+    let resolveFn!: () => void;
+    const promise = new Promise<void>((resolve) => {
+      resolveFn = resolve;
+    });
+    const wake = () => {
+      this.generationWaiters.delete(wake);
+      resolveFn();
+    };
+    this.generationWaiters.add(wake);
+    return {
+      promise,
+      stop: () => {
+        this.generationWaiters.delete(wake);
+      },
+    };
+  }
+
+  /**
+   * Online disk swap under the B replica.
+   *
+   * Synchronously bumps the generation and points at `newDir`, so every patrol
+   * read already on the old medium is recognizable as stale, and the patrol's
+   * generation waiters wake up immediately (a read that would take 8 s no
+   * longer holds a round). Delayed reads parked on the old disk are released
+   * and any pending injected faults (which model the removed medium) are
+   * dropped. The method then drains foreground ops issued against the old disk
+   * so it can report when the old disk is idle and safe to remove.
+   *
+   * The caller is expected to hold the patrol paused and to have prepared an
+   * empty `newDir`.
+   */
+  retarget(newDir: string, drainBudgetMs: number): Promise<RetargetResult> {
+    const run = async (): Promise<RetargetResult> => {
+      // The target must exist before the synchronous switch, because a
+      // foreground op can start the instant the generation moves.
+      await mkdir(newDir, { recursive: true });
+      const previousDir = this.currentDir;
+      const oldGeneration = this.generation;
+      this.generation += 1;
+      this.currentDir = newDir;
+      for (const wake of [...this.generationWaiters]) wake();
+      const releases = [...this.delayReleases];
+      for (const release of releases) release();
+      this.injected.length = 0;
+
+      const start = performance.now();
+      while (
+        (this.fgInFlight.get(oldGeneration) ?? 0) > 0 &&
+        performance.now() - start < drainBudgetMs
+      ) {
+        await sleep(1);
+      }
+      const drained = (this.fgInFlight.get(oldGeneration) ?? 0) === 0;
+      return {
+        previousDir,
+        dir: newDir,
+        generation: this.generation,
+        drained,
+        cancelledDelays: releases.length,
+      };
+    };
+    const next = this.retargeting.then(run, run);
+    this.retargeting = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
   }
 
   /** Delay the next matching read(s). Used by the drill to simulate a slow medium. */
@@ -135,8 +271,15 @@ export class Replica {
         delayMs: 0,
         startedAt: Date.now(),
         skipped: true,
+        generation: this.generation,
       };
     }
+    // Synchronous snapshot: a read belongs to the directory generation and
+    // path in effect when it was issued. If the disk is swapped while it is on
+    // the medium, the generation lets the caller discard the stale result.
+    const generation = this.generation;
+    const path = this.pathFor(key);
+    if (origin === "foreground") this.trackForeground(generation, 1);
     const inject = opts.inject !== false;
     const readId = this.metrics.onReadStart(this.id, origin, key);
     const startedAt = Date.now();
@@ -151,12 +294,12 @@ export class Replica {
       let missing = false;
       let unreadable = false;
       try {
-        raw = await readFile(this.pathFor(key), "utf8");
+        raw = await readFile(path, "utf8");
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code === "ENOENT") missing = true;
         else unreadable = true;
       }
-      if (delayMs > 0) await sleep(delayMs);
+      if (delayMs > 0) await this.sleepCancellable(delayMs, generation);
       if (missing) {
         ok = true;
         return {
@@ -166,6 +309,7 @@ export class Replica {
           delayMs,
           startedAt,
           skipped: false,
+          generation,
         };
       }
       if (unreadable || raw === null) {
@@ -176,6 +320,7 @@ export class Replica {
           delayMs,
           startedAt,
           skipped: false,
+          generation,
         };
       }
       bytes = Buffer.byteLength(raw);
@@ -188,10 +333,30 @@ export class Replica {
         delayMs,
         startedAt,
         skipped: false,
+        generation,
       };
     } finally {
       this.metrics.onReadEnd(readId, this.id, origin, ok, bytes);
+      if (origin === "foreground") this.trackForeground(generation, -1);
     }
+  }
+
+  /** Sleep that a retarget can cut short (frees delayed ops on a removed disk). */
+  private sleepCancellable(ms: number, generation: number): Promise<void> {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        this.delayReleases.delete(finish);
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(finish, ms);
+      // Only ops issued on the current generation are parked on a live disk;
+      // a later retarget releases them.
+      if (generation === this.generation) this.delayReleases.add(finish);
+    });
   }
 
   /** Verification read that never picks up a slow-medium injection. */
@@ -208,8 +373,11 @@ export class Replica {
       if (!this.guardOpen()) throw new PatrolHaltedError();
       this.patrolWritesPending += 1;
     }
-    const body = JSON.stringify(value);
+    const generation = this.generation;
+    // Resolve the target synchronously against the generation it is issued in.
     const path = this.pathFor(key);
+    if (!patrol) this.trackForeground(generation, 1);
+    const body = JSON.stringify(value);
     const tmp = `${path}.tmp-${globalThis.crypto.randomUUID()}`;
     try {
       await writeFile(tmp, body, "utf8");
@@ -220,6 +388,7 @@ export class Replica {
       throw err;
     } finally {
       if (patrol) this.patrolWritesPending -= 1;
+      else this.trackForeground(generation, -1);
     }
   }
 
@@ -228,8 +397,44 @@ export class Replica {
     await writeFile(this.pathFor(key), raw, "utf8");
   }
 
+  /**
+   * Atomically place one value into an arbitrary directory and read it back to
+   * confirm the bytes. Used to carry the acknowledged latest writes onto a
+   * freshly installed disk before it is cut over; not tied to the live
+   * generation (the disk is not B yet).
+   */
+  async seedInto(dir: string, key: string, value: ReplicaValue): Promise<void> {
+    const body = JSON.stringify(value);
+    const path = join(dir, encodeURIComponent(key));
+    const tmp = `${path}.seed-${globalThis.crypto.randomUUID()}`;
+    try {
+      await writeFile(tmp, body, "utf8");
+      await rename(tmp, path);
+      this.metrics.onWrite(this.id, "foreground", true, Buffer.byteLength(body));
+    } catch (err) {
+      this.metrics.onWrite(this.id, "foreground", false, 0);
+      throw err;
+    }
+    const parsed = parseValue(await readFile(path, "utf8"));
+    if (parsed?.token !== value.token || parsed.body !== value.body) {
+      throw new Error(`seeded value for ${key} did not read back intact`);
+    }
+  }
+
+  /** Remove one key's file from an arbitrary directory (seed reconciliation). */
+  async removeFrom(dir: string, key: string): Promise<void> {
+    await rm(join(dir, encodeURIComponent(key)), { force: true });
+  }
+
   async remove(key: string): Promise<void> {
-    await rm(this.pathFor(key), { force: true });
+    const generation = this.generation;
+    const path = this.pathFor(key);
+    this.trackForeground(generation, 1);
+    try {
+      await rm(path, { force: true });
+    } finally {
+      this.trackForeground(generation, -1);
+    }
   }
 }
 

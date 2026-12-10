@@ -23,7 +23,7 @@
  * Run:  npm run drill   (typically well under 80 s)
  * Output: readable report on stdout + machine-readable drill-result.json
  */
-import { writeFile } from "node:fs/promises";
+import { rm, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { startService, type RunningService } from "../src/server.js";
 import { round2, sleep } from "../src/util.js";
@@ -149,6 +149,8 @@ async function main(): Promise<void> {
     await scenario1(base, svc, driver, say);
     say("");
     await scenario2(base, svc, say);
+    say("");
+    await scenario3(base, svc, say);
     say("");
 
     const final = await getStatus(base);
@@ -453,6 +455,208 @@ async function scenario1(
     status.objects.inconsistent === 0,
     `${status.objects.total} objects, ${status.objects.inconsistent} inconsistent`,
   );
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 3: online replacement of replica B's disk
+//   - 16 objects of <= 4 KiB; the old B's patrol read of "disk-00" hangs for 8 s
+//   - pause; nominate an empty directory to take over B; the old disk must be
+//     removable within 2 s of the swap request, with the request acknowledged
+//     meanwhile
+//   - 20 foreground ops/s throughout, each completing within 500 ms
+//   - on the new B every object's body equals its latest successful write,
+//     including one the old B had corrupted
+//   - resume: the same round verifies its remaining objects and repairs every
+//     missing copy on the new B within 1 s, even though the old read needed 8 s
+// ---------------------------------------------------------------------------
+const SWAP_OLD_READ_MS = 8000;
+const SWAP_ACK_BUDGET_MS = 2000;
+const SWAP_RESUME_BUDGET_MS = 1000;
+
+async function scenario3(
+  base: string,
+  svc: RunningService,
+  say: (s: string) => void,
+): Promise<void> {
+  const S = "scenario3";
+  const keys = Array.from({ length: 16 }, (_, i) => `disk-${String(i).padStart(2, "0")}`);
+  const body = (k: string) => `${k}:${"x".repeat(3900)}`; // <= 4 KiB
+  for (const k of keys) await putObject(base, k, body(k));
+  // The old B's copy of disk-05 is corrupted; the swap must recover the latest
+  // acknowledged body from the catalog, not from the removed disk.
+  await tamper(base, "disk-05", "B", { mode: "raw", raw: "### corrupted on the old disk ###" });
+  say(
+    `scenario 3   : seeded ${keys.length} objects (<= 4 KiB), corrupted replica-B disk-05; ` +
+      `replica-B read of disk-00 will take ${SWAP_OLD_READ_MS} ms`,
+  );
+
+  // Fresh workload, including the swapped key.
+  const driver = new ForegroundDriver(base, RATE_PER_SEC);
+  driver.focusKeys = keys;
+  await postJson(`${base}/admin/inject/slow-read`, {
+    key: "disk-00",
+    replica: "B",
+    origin: "patrol",
+    ms: SWAP_OLD_READ_MS,
+  });
+  const runInfo = (await postJson(`${base}/admin/patrol/run`, { keys })) as {
+    roundId?: number;
+  };
+  const roundId = runInfo.roundId ?? 0;
+  await waitForInFlight(base, { origin: "patrol", replica: "B", key: "disk-00" });
+  // Let a couple of other keys get verified first so the round has progress to
+  // preserve, and let foreground traffic overwrite disk-00 itself.
+  await sleep(700);
+
+  const newDir = fileURLToPath(new URL("../drill-b-swap", import.meta.url));
+  await rm(newDir, { recursive: true, force: true });
+  const before = await getStatus(base);
+  const roundAtPause = before.patrol.round;
+
+  // Nominate the empty directory and swap. The HTTP route requires the patrol
+  // paused first (the on-call sequence).
+  const pauseStart = performance.now();
+  await postJson(`${base}/admin/patrol/pause`, {});
+  const pauseAckMs = performance.now() - pauseStart;
+  const swapStart = performance.now();
+  const swap = (await postJson(`${base}/admin/replicas/B/swap`, {
+    dir: newDir,
+  })) as {
+    ok?: boolean;
+    oldDir?: string;
+    dir?: string;
+    keysSeeded?: number;
+    keysQueuedForPatrol?: string[];
+    drainedForeground?: boolean;
+    ackMs?: number;
+  };
+  const swapAckMs = performance.now() - swapStart;
+  say(
+    `scenario 3   : pause ${round2(pauseAckMs)} ms; swap acked in ${round2(swapAckMs)} ms ` +
+      `(seeded ${swap.keysSeeded ?? 0} keys, drained=${swap.drainedForeground})`,
+  );
+  check(
+    S,
+    "swap request is acknowledged within 2 s while the old B read still has seconds to go",
+    swap.ok === true && swapAckMs <= SWAP_ACK_BUDGET_MS,
+    `${round2(swapAckMs)} ms, old read budget ${SWAP_OLD_READ_MS} ms`,
+  );
+  check(
+    S,
+    "swap reports the old disk is drained and safe to remove at ack time",
+    swap.drainedForeground === true,
+    `drainedForeground=${swap.drainedForeground}`,
+  );
+
+  // The old disk can be moved away immediately: remove it now, while the old
+  // patrol read (if it were still awaited) would still be on the medium.
+  const oldDir = swap.oldDir as string;
+  let removedOld = false;
+  try {
+    await rm(oldDir, { recursive: true, force: true });
+    removedOld = true;
+  } catch {
+    removedOld = false;
+  }
+  check(
+    S,
+    "old disk directory is gone within 2 s of the swap request",
+    removedOld,
+    `removed ${oldDir}`,
+  );
+
+  // While still paused, after the swap has returned: the new B already holds
+  // the latest successful body for every key, including the key the old disk
+  // had corrupted. Freeze traffic first so this is a consistent snapshot.
+  driver.freeze();
+  await sleep(150);
+  const mismatched: string[] = [];
+  for (const k of keys) {
+    const latest = svc.store.latest(k);
+    const b = await replicaFile(base, "B", k);
+    if (b.corrupt || latest === undefined || b.token !== latest.token || b.value !== body(k)) {
+      mismatched.push(`${k}(${b.corrupt ? "corrupt" : b.token?.slice(0, 8) ?? "missing"})`);
+    }
+  }
+  check(
+    S,
+    "new B holds the body of each key's latest successful write (including the corrupted one)",
+    mismatched.length === 0 && (swap.keysSeeded ?? 0) >= keys.length,
+    `${keys.length - mismatched.length}/${keys.length} correct, seeded ${swap.keysSeeded ?? 0}` +
+      (mismatched.length ? `; wrong: ${mismatched.join(",")}` : ""),
+  );
+  driver.unfreeze();
+
+  // Resume and time the round: the same round verifies its remaining objects
+  // (and re-checks those it had already done) against the new disk within 1 s,
+  // even though the old read would have taken 8 s.
+  const resumeStart = performance.now();
+  await postJson(`${base}/admin/patrol/resume`, {});
+  const done = await waitForRoundDone(base, roundId, 5000);
+  const roundDoneMs = performance.now() - resumeStart;
+  const round = done.patrol.round;
+  if (!round) throw new Error("round disappeared");
+  say(
+    `scenario 3   : resumed; round ${round.id} completed in ${round2(roundDoneMs)} ms ` +
+      `checked=${round.checked}/${round.total} repaired=${round.repaired} verified=${round.verified}`,
+  );
+  check(
+    S,
+    "same round verifies its remaining objects and repairs the new B within 1 s of resume",
+    round.checked === round.total && roundDoneMs <= SWAP_RESUME_BUDGET_MS && round.failed === 0,
+    `${round2(roundDoneMs)} ms, checked ${round.checked}/${round.total}, repaired ${round.repaired}`,
+  );
+
+  // Foreground traffic ran at 20/s across the swap; every request met budget.
+  const swapWindow = driver.results.filter(
+    (r) => r.issuedAt >= swapStart - 1000 && r.issuedAt <= Date.now(),
+  );
+  const slow = swapWindow.filter((r) => !r.ok || r.latencyMs > FG_BUDGET_MS);
+  check(
+    S,
+    "foreground requests across the swap all succeeded within 500 ms",
+    swapWindow.length > 0 && slow.length === 0,
+    `${swapWindow.length} requests, max ${round2(
+      swapWindow.reduce((m, r) => Math.max(m, r.latencyMs), 0),
+    )} ms, ${slow.length} over budget/failed`,
+  );
+
+  // After the round completes under live traffic, every key is consistent with
+  // its latest acknowledged write on the new B.
+  driver.freeze();
+  await sleep(150);
+  const post: string[] = [];
+  for (const k of keys) {
+    const latest = svc.store.latest(k);
+    const b = await replicaFile(base, "B", k);
+    if (b.corrupt || latest === undefined || b.token !== latest.token) post.push(k);
+  }
+  check(
+    S,
+    "after resume, the new B still holds the latest acknowledged body for every key",
+    post.length === 0,
+    `${keys.length - post.length}/${keys.length} correct${post.length ? `; wrong: ${post.join(",")}` : ""}`,
+  );
+  driver.stop();
+
+  const final = await getStatus(base);
+  const b05 = await replicaFile(base, "B", "disk-05");
+  check(
+    S,
+    "new B holds the latest body for every key and is fully consistent",
+    final.objects.inconsistent === 0 && b05.token !== null && b05.value === body("disk-05"),
+    `${final.objects.inconsistent} inconsistent; disk-05 B token=${b05.token?.slice(0, 8) ?? "missing"}`,
+  );
+  // Sanity: the round's preserved position was not reset by the swap.
+  if (roundAtPause) {
+    check(
+      S,
+      "swap kept the running round and its position",
+      round.id === roundAtPause.id,
+      `round ${round.id} (was ${roundAtPause.id}, checked ${roundAtPause.checked} at pause)`,
+    );
+  }
+  await rm(newDir, { recursive: true, force: true });
 }
 
 // ---------------------------------------------------------------------------
@@ -804,8 +1008,9 @@ async function replicaFile(
 async function waitForRoundDone(
   base: string,
   roundId: number,
+  timeoutMs = 20000,
 ): Promise<ServiceStatus> {
-  const deadline = Date.now() + 20000;
+  const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const s = await getStatus(base);
     if (
@@ -817,7 +1022,7 @@ async function waitForRoundDone(
     }
     await sleep(25);
   }
-  throw new Error(`patrol round ${roundId} did not complete within 20 s`);
+  throw new Error(`patrol round ${roundId} did not complete within ${timeoutMs} ms`);
 }
 
 async function putObject(base: string, key: string, value: string): Promise<void> {

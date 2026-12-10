@@ -39,6 +39,13 @@ export class ObjectStore {
   private readonly keyLocks = new Map<string, Mutex>();
   private readonly catalog = new Map<string, CatalogEntry>();
   private readonly statusCache = new Map<string, [ReplicaStatus, ReplicaStatus]>();
+  /**
+   * Serializes foreground mutations (write/delete) against an online disk
+   * swap. A swap takes the same gate, so it drains any in-flight foreground
+   * write before it cuts over: a write can never straddle the old and new
+   * directory and leave the two replicas with different tokens.
+   */
+  private readonly storageGate = new Mutex();
 
   constructor(
     readonly replicaA: Replica,
@@ -51,6 +58,16 @@ export class ObjectStore {
 
   latest(key: string): CatalogEntry | undefined {
     return this.catalog.get(key);
+  }
+
+  /** Run a foreground write/delete that touches both replicas. */
+  runForegroundMutation<T>(fn: () => Promise<T>): Promise<T> {
+    return this.storageGate.runExclusive(fn);
+  }
+
+  /** Run an online disk swap, draining in-flight foreground mutations first. */
+  runStorageSwap<T>(fn: () => Promise<T>): Promise<T> {
+    return this.storageGate.runExclusive(fn);
   }
 
   cachedStatus(key: string): [ReplicaStatus, ReplicaStatus] {

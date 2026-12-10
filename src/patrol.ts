@@ -25,6 +25,8 @@ export interface RoundState {
   repairedKeys: string[];
   /** Keys whose verification a pause interrupted and that were re-run. */
   resumedKeys: string[];
+  /** Keys already counted as verified in this round (internal). */
+  verifiedKeys: Set<string>;
 }
 
 export interface PatrolProgress {
@@ -91,6 +93,23 @@ export class Patrol {
 
   private resumeWaiters: Array<() => void> = [];
   private roundSeq = 0;
+  /**
+   * Waiters for "stop waiting on a patrol read". Woken on pause and on resume
+   * so a read parked on a slow medium never holds a round past the operator's
+   * decision: once pause is asked for, or resume is requested, the round stops
+   * waiting for that read (its result is discarded).
+   */
+  private readonly readInterrupts = new Set<() => void>();
+  /**
+   * Storage epoch, bumped by the service whenever a disk is swapped in. A key
+   * verified before the swap must be re-verified afterwards (on a fresh disk
+   * every object is missing until repaired), even if the round had moved on.
+   */
+  private storageEpoch = 0;
+  /** Keys queued for re-verification after a swap, in round order. */
+  private readonly reverifyQueue: string[] = [];
+  /** Keys of the running round it has not started yet (avoids double work). */
+  private readonly pendingKeys = new Set<string>();
 
   constructor(
     private readonly primary: Replica,
@@ -163,9 +182,11 @@ export class Patrol {
       failed: 0,
       repairedKeys: [],
       resumedKeys: [],
+      verifiedKeys: new Set(),
     };
     this.round = round;
     this.lastError = null;
+    this.reverifyQueue.length = 0;
     this.running = true;
     this.phase = "waiting";
     void this.runRound(round).catch((err: unknown) => {
@@ -176,58 +197,182 @@ export class Patrol {
     return { accepted: true, roundId: round.id };
   }
 
-  private async runRound(round: RoundState): Promise<void> {
-    for (const key of round.keys) {
-      await this.waitWhilePaused();
-      this.currentKey = key;
+  /** Current storage epoch (bumped by the service on a disk swap). */
+  get epoch(): number {
+    return this.storageEpoch;
+  }
 
-      let interrupted = false;
-      let settled = false;
-      while (!settled) {
-        if (this.pausedFlag) {
-          interrupted = true;
-          await this.waitWhilePaused();
-          continue;
-        }
-        try {
-          if ((await this.verifyKey(key)) === "paused") {
+  /**
+   * Record that a disk was swapped in. Every key of the running round is
+   * queued for re-verification in round order: a result computed against the
+   * removed disk says nothing about the new one, and on the new disk the
+   * patrol is what confirms (and repairs) every copy. This lets the round that
+   * was part-way through when the operator changed disk still finish on the
+   * new disk, without the operator starting a new round.
+   */
+  noteStorageSwap(): { epoch: number; queued: string[] } {
+    this.storageEpoch += 1;
+    const round = this.round;
+    if (!round || round.completedAt) return { epoch: this.storageEpoch, queued: [] };
+    const queued: string[] = [];
+    for (const key of round.keys) {
+      // Keys not yet started stay in the main queue; only schedule the ones
+      // already done (or in progress) for a second pass on the new disk.
+      if (this.pendingKeys.has(key)) continue;
+      if (!this.reverifyQueue.includes(key)) {
+        this.reverifyQueue.push(key);
+        queued.push(key);
+      }
+    }
+    return { epoch: this.storageEpoch, queued };
+  }
+
+  private async runRound(round: RoundState): Promise<void> {
+    const queue: string[] = [...round.keys];
+    this.pendingKeys.clear();
+    for (const key of round.keys) this.pendingKeys.add(key);
+    const settledKeys = new Set<string>();
+    try {
+      while (queue.length > 0 || this.reverifyQueue.length > 0) {
+        await this.waitWhilePaused();
+        const key = queue.length > 0 ? (queue.shift() as string) : (this.reverifyQueue.shift() as string);
+        this.pendingKeys.delete(key);
+        this.currentKey = key;
+
+        let interrupted = false;
+        for (;;) {
+          if (this.pausedFlag) {
             interrupted = true;
             await this.waitWhilePaused();
             continue;
           }
-          settled = true;
-        } catch (err) {
-          this.lastError = `${key}: ${err instanceof Error ? err.message : String(err)}`;
-          round.failed += 1;
-          settled = true;
+          const epoch = this.storageEpoch;
+          try {
+            const outcome = await this.verifyKey(key);
+            if (outcome === "paused") {
+              interrupted = true;
+              await this.waitWhilePaused();
+              continue;
+            }
+            if (outcome === "stale") continue;
+            // A swap that landed while this key was being verified invalidates
+            // the result even if it looked consistent: retry on the new disk.
+            if (this.storageEpoch !== epoch) continue;
+            break;
+          } catch (err) {
+            this.lastError = `${key}: ${err instanceof Error ? err.message : String(err)}`;
+            round.failed += 1;
+            break;
+          }
+        }
+        if (interrupted && !round.resumedKeys.includes(key)) {
+          round.resumedKeys.push(key);
+        }
+        if (!settledKeys.has(key)) {
+          settledKeys.add(key);
+          round.checked += 1;
         }
       }
-      if (interrupted && !round.resumedKeys.includes(key)) {
-        round.resumedKeys.push(key);
-      }
-      round.checked += 1;
+    } finally {
+      this.pendingKeys.clear();
+      this.currentKey = null;
+      round.completedAt = nowIso();
+      this.running = false;
+      this.phase = "idle";
     }
+  }
 
-    this.currentKey = null;
-    round.completedAt = nowIso();
-    this.running = false;
-    this.phase = "idle";
+  /**
+   * A patrol read that gives up as soon as its disk is swapped or the
+   * operator pauses/resumes. Without this, a read parked on a medium that an
+   * operator has just removed (or decided to pause past) would hold the whole
+   * round for its full latency. The read itself is a promise we simply stop
+   * awaiting; its eventual result is discarded.
+   */
+  private async readObserved(
+    replica: Replica,
+    key: string,
+  ): Promise<
+    | { kind: "read"; result: ReplicaReadResult }
+    | { kind: "paused" }
+    | { kind: "stale" }
+  > {
+    const generation = replica.currentGeneration;
+    const watch = replica.watchGeneration(generation);
+    const interrupt = this.watchReadInterrupt();
+    const reading = replica.read(key, { origin: "patrol" });
+    // If we abandon the read below, keep its eventual settlement from
+    // surfacing as an unhandled rejection.
+    reading.catch(() => undefined);
+    const first = await Promise.race([
+      reading.then((result) => ({ kind: "read" as const, result })),
+      watch.promise.then(() => ({ kind: "swapped" as const })),
+      interrupt.promise.then(() => ({ kind: "interrupted" as const })),
+    ]);
+    watch.stop();
+    interrupt.stop();
+    // Even if the read itself finished first, a swap that happened after it
+    // started makes its content old-disk content: discard it.
+    if (replica.currentGeneration !== generation) return { kind: "stale" };
+    if (first.kind === "swapped") return { kind: "stale" };
+    if (first.kind === "interrupted") {
+      return this.pausedFlag ? { kind: "paused" } : { kind: "stale" };
+    }
+    if (first.result.skipped || this.pausedFlag) return { kind: "paused" };
+    if (first.result.generation !== generation) return { kind: "stale" };
+    return { kind: "read", result: first.result };
+  }
+
+  private watchReadInterrupt(): { promise: Promise<void>; stop: () => void } {
+    let resolveFn!: () => void;
+    const promise = new Promise<void>((resolve) => {
+      resolveFn = resolve;
+    });
+    let done = false;
+    const wake = () => {
+      if (done) return;
+      done = true;
+      this.readInterrupts.delete(wake);
+      resolveFn();
+    };
+    this.readInterrupts.add(wake);
+    return {
+      promise,
+      stop: () => {
+        done = true;
+        this.readInterrupts.delete(wake);
+      },
+    };
+  }
+
+  private interruptPatrolReads(): void {
+    for (const wake of [...this.readInterrupts]) wake();
   }
 
   /**
    * Verify and, if needed, repair one key.
    * Returns "paused" if the pause flag was observed before the key settled;
-   * the caller re-runs the same key after resume.
+   * the caller re-runs the same key after resume. Returns "stale" if the disk
+   * under a replica was swapped while a read was in flight; the caller retries
+   * the key against the new disk.
    */
-  private async verifyKey(key: string): Promise<"ok" | "paused"> {
+  private async verifyKey(key: string): Promise<"ok" | "paused" | "stale"> {
     if (this.pausedFlag) return "paused";
+    const genA = this.primary.currentGeneration;
+    const genB = this.secondary.currentGeneration;
+    const changed = () =>
+      this.primary.currentGeneration !== genA ||
+      this.secondary.currentGeneration !== genB;
+
     this.phase = "reading-primary";
-    const primaryRead = await this.primary.read(key, { origin: "patrol" });
-    if (primaryRead.skipped || this.pausedFlag) return "paused";
+    const primaryRead = await this.readObserved(this.primary, key);
+    if (primaryRead.kind === "paused") return "paused";
+    if (primaryRead.kind === "stale" || changed()) return "stale";
 
     this.phase = "reading-secondary";
-    const secondaryRead = await this.secondary.read(key, { origin: "patrol" });
-    if (secondaryRead.skipped || this.pausedFlag) return "paused";
+    const secondaryRead = await this.readObserved(this.secondary, key);
+    if (secondaryRead.kind === "paused") return "paused";
+    if (secondaryRead.kind === "stale" || changed()) return "stale";
 
     this.phase = "verifying";
     return this.store.withKey(key, async () => {
@@ -235,10 +380,13 @@ export class Patrol {
       // medium. Re-read both replicas under the key lock (where no client
       // write can be half done) and let the catalog decide the reference.
       if (this.pausedFlag) return "paused" as const;
+      if (changed()) return "stale" as const;
       const freshA = await this.primary.readDirect(key, "patrol");
       if (freshA.skipped || this.pausedFlag) return "paused" as const;
+      if (changed() || freshA.generation !== genA) return "stale" as const;
       const freshB = await this.secondary.readDirect(key, "patrol");
       if (freshB.skipped || this.pausedFlag) return "paused" as const;
+      if (changed() || freshB.generation !== genB) return "stale" as const;
 
       const catalog = this.store.latest(key);
       let target: ReplicaValue | null;
@@ -248,7 +396,10 @@ export class Patrol {
         // Never written through this service: the primary is the reference,
         // per "以主副本为准", falling back to the secondary if A is empty.
         target =
-          primaryRead.parsed ?? freshA.parsed ?? secondaryRead.parsed ?? freshB.parsed;
+          primaryRead.result.parsed ??
+          freshA.parsed ??
+          secondaryRead.result.parsed ??
+          freshB.parsed;
         if (target) {
           this.store.setLatest(key, target);
           this.store.invalidateStatus(key);
@@ -267,16 +418,21 @@ export class Patrol {
       if (aOk && bOk) {
         this.store.cacheStatus(key, statusOf(freshA, target), statusOf(freshB, target));
         const round = this.round;
-        if (round) round.verified += 1;
+        if (round && !round.verifiedKeys.has(key)) {
+          round.verifiedKeys.add(key);
+          round.verified += 1;
+        }
         this.phase = "verifying";
         return "ok" as const;
       }
 
       // Repair. Replica writes consult the patrol guard synchronously, so a
       // write is either registered before a pause ack (and drained first) or
-      // refused. A refusal means: re-run this key after resume.
+      // refused. A refusal means: re-run this key after resume. A generation
+      // change means the disk moved under us: retry on the new disk.
       this.phase = "repairing";
       if (this.pausedFlag) return "paused" as const;
+      if (changed()) return "stale" as const;
       let wrote = false;
       try {
         if (!aOk) {
@@ -284,6 +440,7 @@ export class Patrol {
           wrote = true;
         }
         if (this.pausedFlag) return "paused" as const;
+        if (changed()) return "stale" as const;
         if (!bOk) {
           await this.secondary.write(key, target, "patrol");
           wrote = true;
@@ -295,10 +452,13 @@ export class Patrol {
       if (wrote) this.recordRepair(key);
 
       if (this.pausedFlag) return "paused" as const;
+      if (changed()) return "stale" as const;
       const finalA = aOk ? freshA : await this.primary.readDirect(key, "patrol");
       if (finalA.skipped || this.pausedFlag) return "paused" as const;
+      if (changed() || finalA.generation !== genA) return "stale" as const;
       const finalB = bOk ? freshB : await this.secondary.readDirect(key, "patrol");
       if (finalB.skipped || this.pausedFlag) return "paused" as const;
+      if (changed() || finalB.generation !== genB) return "stale" as const;
       this.store.cacheStatus(key, statusOf(finalA, target), statusOf(finalB, target));
 
       this.phase = "verifying";
@@ -327,6 +487,10 @@ export class Patrol {
     this.pausedAt = nowIso();
     this.pauseCount += 1;
     this.phase = "paused";
+    // Stop waiting on any patrol read already on the medium. Its result could
+    // only be discarded anyway; waiting for it would make the round lag the
+    // operator's pause by the full media latency (seconds).
+    this.interruptPatrolReads();
     return { alreadyPaused: false, pausedAt: this.pausedAt };
   }
 
@@ -354,6 +518,9 @@ export class Patrol {
     this.resumedAt = nowIso();
     this.resumeCount += 1;
     this.phase = this.running ? "waiting" : "idle";
+    // Belt and braces: any read still being awaited at resume is abandoned
+    // and the key re-verified, so the round cannot be delayed by an old read.
+    this.interruptPatrolReads();
     const waiters = this.resumeWaiters.splice(0);
     for (const wake of waiters) wake();
     return { alreadyRunning: false, resumedAt: this.resumedAt };

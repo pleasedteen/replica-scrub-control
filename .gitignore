@@ -3,3 +3,5 @@ data/
 dist/
 drill-result.json
 *.log
+
+drill-b-swap/

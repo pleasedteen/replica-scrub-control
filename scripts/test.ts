@@ -283,6 +283,83 @@ async function main(): Promise<void> {
     }
   });
 
+  await test("disk swap: stale run is abandoned and old disk becomes unreferenced fast", async () => {
+    const r = await rig();
+    try {
+      const keys = Array.from({ length: 16 }, (_, i) => `obj${String(i).padStart(2, "0")}`);
+      for (const k of keys) await write(r, k, `body-${k}`);
+      // Corrupt one secondary file so the swap must recover it from the catalog.
+      await r.b.writeRaw("obj03", "%%% corrupt %%%");
+      // A patrol read parked on B for 8 s models a hung old disk.
+      r.b.injectReadDelay({ key: "obj00", origin: "patrol", ms: 8000 });
+      const { roundId } = r.patrol.run(keys);
+      await sleep(30);
+      r.patrol.requestPause();
+      await r.patrol.awaitQuiescent(200);
+
+      const newDir = join(r.dir, "b-new");
+      const genBefore = r.b.currentGeneration;
+      const t0 = performance.now();
+      const retarget = await r.b.retarget(newDir, 400);
+      const swapMs = performance.now() - t0;
+      assert.equal(retarget.drained, true);
+      assert.ok(swapMs < 2000, `swap took ${swapMs} ms`);
+      assert.equal(r.b.dir, newDir);
+      assert.equal(retarget.generation, genBefore + 1);
+      assert.equal(r.b.currentGeneration, genBefore + 1);
+
+      r.patrol.noteStorageSwap();
+      const resumeAt = performance.now();
+      r.patrol.resume();
+      await waitRound(r, roundId, 2000);
+      const roundDoneMs = performance.now() - resumeAt;
+      assert.ok(roundDoneMs < 1000, `round finished ${roundDoneMs} ms after resume`);
+      // Every object is present on the new B with the latest acknowledged body.
+      for (const k of keys) {
+        const latest = r.store.latest(k);
+        const b = await r.b.readDirect(k, "foreground");
+        assert.equal(b.parsed?.token, latest?.token, `${k} on new B`);
+        assert.equal(b.parsed?.body, `body-${k}`);
+      }
+      // The corrupted object was restored from the catalog, not the old disk.
+      const repaired = await r.b.readDirect("obj03", "foreground");
+      assert.equal(repaired.parsed?.body, "body-obj03");
+      assert.equal(r.patrol.progress().round?.checked, keys.length);
+    } finally {
+      await r.close();
+    }
+  });
+
+  await test("disk swap: foreground writes never split across old and new disk", async () => {
+    const r = await rig();
+    try {
+      await write(r, "hot", "seed");
+      const newDir = join(r.dir, "b-new-2");
+      const writes = Array.from({ length: 40 }, (_, i) =>
+        r.store.runForegroundMutation(() => write(r, "hot", `w${i}`)),
+      );
+      const swap = r.store.runStorageSwap(() => r.b.retarget(newDir, 400));
+      const [acks] = await Promise.all([Promise.all(writes), swap]);
+      const latest = acks.reduce((x, y) => (y.version > x.version ? y : x));
+      // Every acknowledged write landed fully on replica A; the new B starts
+      // empty, but A never lost a write and the catalog names the newest one.
+      assert.equal(r.store.latest("hot")?.token, latest.token);
+      const a = await r.a.readDirect("hot", "foreground");
+      assert.equal(a.parsed?.token, latest.token);
+      assert.equal(a.parsed?.body, latest.readback.A.body);
+      const bBefore = await r.b.readDirect("hot", "foreground");
+      assert.equal(bBefore.exists, false, "new B starts empty");
+      // The patrol rebuilds B from the catalog.
+      const { roundId } = r.patrol.run(["hot"]);
+      await waitRound(r, roundId);
+      const b = await r.b.readDirect("hot", "foreground");
+      assert.equal(b.parsed?.token, latest.token);
+      assert.equal(b.parsed?.body, latest.readback.A.body);
+    } finally {
+      await r.close();
+    }
+  });
+
   console.log("");
   console.log(`tests: ${passed} passed, ${failures.length} failed`);
   if (failures.length > 0) process.exitCode = 1;

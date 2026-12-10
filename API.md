@@ -82,6 +82,12 @@
       "repairedKeys": [], "resumedKeys": []
     }
   },
+  "storage": {                     // B 盘当前落点与最近的换盘
+    "replicaB": {
+      "dir": "…/replica-b", "generation": 0, "swapCount": 0,
+      "lastSwap": null             // 换盘后：{ swappedAt, previousDir, dir, generation, drained, keysSeeded, patrolEpoch }
+    }
+  },
   "objects": {                     // 对象级一致性
     "total": 5, "inconsistent": 0,
     "items": [ { "key": "alpha", "latest": { "version": 42, "token": "…", "writtenAt": "…" },
@@ -112,6 +118,42 @@
 
 ### `POST /admin/patrol/resume`
 恢复巡检。返回 `{ "ok": true, "paused": false, "resumedAt": "…" }`。恢复后本轮继续完成尚未核验/修复的对象，包括暂停前已发起读取但未核验完的对象。
+
+### `POST /admin/replicas/B/swap` — 在线更换 B 盘
+值班员发现旧 B 的巡检读迟迟不返回时，用它把第二副本 B 换到一块空盘上。别名：`POST /admin/replica-b/swap`、`POST /admin/disk/swap`。
+
+请求体（均可选）：
+```jsonc
+{
+  "dir": "/path/to/empty-dir",  // 接管 B 的空目录；省略则服务自动新建一个临时空目录
+  "pausePatrol": true           // 缺省 true：未暂停时自动暂停；显式 false 则要求先手动暂停
+}
+```
+响应：
+```jsonc
+{
+  "ok": true, "replica": "B", "swapped": true,
+  "oldDir": "…/replica-b",       // 换下的旧目录，回执后服务不再引用，可直接移走
+  "dir": "…/empty-dir",          // 新的 B 目录
+  "generation": 2,               // 目录代次，每次换盘 +1
+  "keysSeeded": 5,               // 从目录（已回执最新写入）预置到新盘的对象数
+  "keysQueuedForPatrol": ["alpha"], // 本轮已核验过、需在新盘上重核验的对象
+  "patrolEpoch": 1,
+  "drainedForeground": true,     // 旧盘上的前台写已排空
+  "cancelledSlowReads": 1,       // 旧盘上被提前释放的注入慢读
+  "ackMs": 46.6,
+  "safeToRemoveOldDir": true     // true 表示此刻可移走旧盘（等价于 drainedForeground）
+}
+```
+语义与保证：
+- **需要巡检暂停**（或自动暂停）。暂停后巡检不再发起介质操作，旧盘上还未返回的慢读不会拖住换盘。
+- **新盘立即成为完整副本**：每个键的最新“已回执成功写入”（目录中的版本，含正文）在切换前写入新盘并回读确认，因此在旧 B 上已损坏/丢失的对象，新 B 上也是正确的正文；与并发覆盖竞态的部分在切换前按目录再校正一次。
+- **切换与前台写互斥**：换盘在一把存储闸门内完成，切换前已在途的前台写先完成，切换后新写落到新盘，任何一笔成功写入都不会被拆到两块盘上。
+- **回执即可移走旧盘**：回执时服务已不再引用旧目录、旧盘上的前台操作也已排空（`safeToRemoveOldDir: true`），可直接 `rm -rf` 旧目录；即使旧盘的巡检读原本还要等 8 秒也不影响。
+- **原轮次继续**：换盘不终止正在跑的巡检轮次；本轮已核验过的对象会排入重核验队列，恢复后同一进程、同一轮次内对新盘完成核验与缺失副本修复。
+- 换盘期间与换盘前后，按 key 的前台小对象读写不受影响（仍走目录与两块盘的既有路径）。
+
+失败情形：目录非空返回 409；`dir` 非字符串返回 400；巡检暂停未确认且 `pausePatrol:false` 返回 409。
 
 ### `GET /admin/replicas/{A|B}/objects/{key}`
 单独核对某一份副本的实际文件内容：

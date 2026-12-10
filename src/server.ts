@@ -1,17 +1,46 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { ForegroundMetrics, ReplicaMetrics } from "./metrics.js";
+import { Mutex } from "./locks.js";
 import { Replica } from "./replica.js";
 import { ObjectStore } from "./store.js";
 import { Patrol } from "./patrol.js";
-import { round2 } from "./util.js";
+import { nowIso, round2 } from "./util.js";
 
 export interface ServiceOptions {
   host?: string;
   port?: number;
   dataDir?: string;
+}
+
+export interface SwapResult {
+  ok: true;
+  replica: "B";
+  swapped: true;
+  oldDir: string;
+  dir: string;
+  generation: number;
+  keysSeeded: number;
+  keysQueuedForPatrol: string[];
+  patrolEpoch: number;
+  drainedForeground: boolean;
+  cancelledSlowReads: number;
+  ackMs: number;
+  safeToRemoveOldDir: boolean;
+}
+
+export interface SwapOptions {
+  /** Empty directory to take over as replica B. Omitted: mint a fresh one. */
+  dir?: string;
+  /**
+   * Pause the patrol automatically if it is not already paused. Defaults to
+   * true: the operator's intent is "stop patrol work on the old disk and take
+   * it away", so requiring a separate pause call first would add a failure
+   * mode. Set false to demand an explicit pause.
+   */
+  pausePatrol?: boolean;
 }
 
 export interface RunningService {
@@ -24,11 +53,54 @@ export interface RunningService {
   fgMetrics: ForegroundMetrics;
   replicaA: Replica;
   replicaB: Replica;
+  /** Online replacement of replica B's disk; shared by the HTTP route. */
+  swapReplicaBDisk: (opts?: SwapOptions) => Promise<SwapResult>;
   close: () => Promise<void>;
 }
 
 interface JsonBody {
   [k: string]: unknown;
+}
+
+interface SwapRecord {
+  swappedAt: string;
+  previousDir: string;
+  dir: string;
+  generation: number;
+  drained: boolean;
+  keysSeeded: number;
+  patrolEpoch: number;
+}
+
+/** Upper bound on how long a swap waits for in-flight foreground writes. */
+const SWAP_DRAIN_BUDGET_MS = 400;
+
+/** An error carrying the HTTP status the route should report. */
+function httpError(code: number, message: string): Error {
+  const err = new Error(message) as Error & { code: number };
+  err.code = code;
+  return err;
+}
+
+/**
+ * Pick the first of `names` present in the body. Reports whether any was
+ * present and, if so, the string value (undefined when a non-string was given,
+ * which the caller treats as a bad request).
+ */
+function firstString(
+  body: JsonBody,
+  names: string[],
+): { present: boolean; value: string | undefined } {
+  for (const name of names) {
+    if (body[name] !== undefined) {
+      const raw = body[name];
+      if (typeof raw !== "string" || raw.trim() === "") {
+        return { present: true, value: undefined };
+      }
+      return { present: true, value: raw };
+    }
+  }
+  return { present: false, value: undefined };
 }
 
 export async function startService(opts: ServiceOptions = {}): Promise<RunningService> {
@@ -41,6 +113,10 @@ export async function startService(opts: ServiceOptions = {}): Promise<RunningSe
   await Promise.all([replicaA.init(), replicaB.init()]);
   const store = new ObjectStore(replicaA, replicaB);
   const patrol = new Patrol(replicaA, replicaB, store);
+  let swapCount = 0;
+  let lastSwap: SwapRecord | null = null;
+  /** Serializes swap requests so two operators cannot interleave cutovers. */
+  const swapGate = new Mutex();
 
   const server = createServer((req, res) => {
     handle(req, res).catch((err: unknown) => {
@@ -122,6 +198,42 @@ export async function startService(opts: ServiceOptions = {}): Promise<RunningSe
       });
     }
 
+    // ---- Admin: online replacement of replica B's disk ------------------
+    // The on-call path: the old B's patrol read never comes back, so the
+    // operator pauses the patrol (which skips any read on the stuck medium)
+    // and nominates an empty directory to take over B. The catalog holds the
+    // latest acknowledged write per key, so it is the source of truth used to
+    // seed the new disk -- including objects the old disk had corrupted.
+    //
+    // Accepted spellings: POST /admin/replicas/B/swap, /admin/replica-b/swap,
+    // /admin/disk/swap. Body: { dir } (aliases: directory, path, newDir).
+    // A `pausePatrol: false` field demands an explicit earlier pause.
+    if (
+      (path === "/admin/replicas/B/swap" ||
+        path === "/admin/replica-b/swap" ||
+        path === "/admin/disk/swap") &&
+      method === "POST"
+    ) {
+      const body = await readJson(req);
+      const dirField = firstString(body, ["dir", "directory", "path", "newDir"]);
+      if (dirField.present && dirField.value === undefined) {
+        return sendJson(res, 400, { error: "dir must be a string" });
+      }
+      try {
+        const out = await swapReplicaBDisk({
+          ...(dirField.value !== undefined ? { dir: dirField.value } : {}),
+          ...(body.pausePatrol === false ? { pausePatrol: false } : {}),
+        });
+        return sendJson(res, 200, out);
+      } catch (err) {
+        const raw = (err as { code?: unknown }).code;
+        const code = typeof raw === "number" && raw >= 400 && raw <= 599 ? raw : 500;
+        return sendJson(res, code, {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
     // ---- Admin: public operational view ---------------------------------
     if (path === "/admin/status" && method === "GET") {
       const progress = patrol.progress();
@@ -169,6 +281,14 @@ export async function startService(opts: ServiceOptions = {}): Promise<RunningSe
         longestInFlightRead: longest,
         diagnosis,
         patrol: progress,
+        storage: {
+          replicaB: {
+            dir: replicaB.dir,
+            generation: replicaB.currentGeneration,
+            swapCount,
+            lastSwap,
+          },
+        },
         objects: {
           total: objects.length,
           inconsistent,
@@ -257,6 +377,160 @@ export async function startService(opts: ServiceOptions = {}): Promise<RunningSe
     return sendJson(res, 404, { error: "not found" });
   }
 
+  /**
+   * Online replacement of replica B's disk. Shared by the HTTP route and by
+   * programmatic callers (the drill).
+   *
+   * Contract:
+   *  - Requires the patrol paused (or `pausePatrol: false` to demand an
+   *    explicit earlier pause). A paused patrol issues no medium operation, so
+   *    a patrol read stuck on the old disk cannot interfere and the cutover is
+   *    fast.
+   *  - The new directory must be empty. It is seeded from the catalog -- the
+   *    latest acknowledged write per key -- so it immediately holds the latest
+   *    successful body for every key, including objects the old disk had
+   *    corrupted. Nothing is read off the old disk (which may be hung), so the
+   *    old disk is unreferenced and safe to remove as soon as the swap
+   *    returns.
+   *  - Seeding happens before the cutover so foreground traffic is not held
+   *    up. The cutover then runs under the storage gate: a foreground write
+   *    already in flight finishes first, and no new one starts until B points
+   *    at the new disk, so no acknowledged write is split across the two.
+   *    Anything that changed during seeding is reconciled before the switch.
+   *  - After the swap the running patrol round re-verifies every object of the
+   *    round against the catalog on the new disk, so the same round finishes
+   *    the verification work on the replacement disk.
+   *  - On return, the service no longer references the old directory and every
+   *    foreground op issued on it has drained; it is safe to remove.
+   */
+  async function swapReplicaBDisk(opts: SwapOptions = {}): Promise<SwapResult> {
+    return swapGate.runExclusive(() => doSwapReplicaBDisk(opts));
+  }
+
+  async function doSwapReplicaBDisk(opts: SwapOptions = {}): Promise<SwapResult> {
+    const t0 = performance.now();
+    if (opts.dir !== undefined && (typeof opts.dir !== "string" || opts.dir.trim() === "")) {
+      throw httpError(400, "dir must be a non-empty string");
+    }
+    if (!patrol.paused) {
+      if (opts.pausePatrol !== false) {
+        patrol.requestPause();
+        await patrol.awaitQuiescent(200);
+      } else {
+        throw httpError(409, "pause the patrol before swapping replica B's disk");
+      }
+    }
+    const newDir =
+      opts.dir !== undefined
+        ? resolve(opts.dir)
+        : await mkdtemp(join(dataDir, "replica-b-swap-"));
+    if (opts.dir !== undefined) {
+      const existing = await safeReadDir(newDir);
+      if (existing === null) {
+        throw httpError(400, `cannot read directory ${newDir}`);
+      }
+      if (existing.length > 0) {
+        throw httpError(
+          409,
+          `replacement directory is not empty (${existing.length} entries): ${newDir}`,
+        );
+      }
+    }
+    await mkdir(newDir, { recursive: true });
+
+    let seeded = 0;
+    let result;
+    try {
+      // 1) Carry every acknowledged write onto the new disk up front, without
+      //    holding the storage gate so foreground traffic keeps flowing. The
+      //    catalog is the reference, so an object the old disk had corrupted
+      //    comes back with its latest successful body, not the bad copy.
+      const seededTokens = new Map<string, string>();
+      for (const key of store.keys()) {
+        const entry = store.latest(key);
+        if (!entry) continue;
+        await replicaB.seedInto(newDir, key, {
+          version: entry.version,
+          token: entry.token,
+          writtenAt: entry.writtenAt,
+          body: entry.body,
+        });
+        seededTokens.set(key, entry.token);
+        seeded += 1;
+      }
+      // 2) Cut over under the storage gate: an in-flight foreground write
+      //    finishes first, then anything that changed, appeared or was deleted
+      //    while copying is reconciled, so the new disk holds exactly the latest
+      //    acknowledged state the moment it becomes replica B.
+      result = await store.runStorageSwap(async () => {
+        const keys = new Set<string>([...seededTokens.keys(), ...store.keys()]);
+        for (const key of keys) {
+          const entry = store.latest(key);
+          if (!entry) {
+            if (seededTokens.has(key)) await replicaB.removeFrom(newDir, key);
+            continue;
+          }
+          if (entry.token === seededTokens.get(key)) continue;
+          await replicaB.seedInto(newDir, key, {
+            version: entry.version,
+            token: entry.token,
+            writtenAt: entry.writtenAt,
+            body: entry.body,
+          });
+        }
+        return replicaB.retarget(newDir, SWAP_DRAIN_BUDGET_MS);
+      });
+    } catch (err) {
+      throw httpError(
+        500,
+        `could not swap replica B's disk: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    const swapInfo = patrol.noteStorageSwap();
+    // B now holds exactly the catalog value for every key, so publish that in
+    // the health view; the patrol will re-verify the whole running round on the
+    // new disk and confirm or correct each entry.
+    for (const key of store.keys()) {
+      const entry = store.latest(key);
+      if (!entry) continue;
+      const [a] = store.cachedStatus(key);
+      store.cacheStatus(key, a, {
+        health: "match",
+        version: entry.version,
+        token: entry.token,
+        writtenAt: entry.writtenAt,
+      });
+    }
+    swapCount += 1;
+    lastSwap = {
+      swappedAt: nowIso(),
+      previousDir: result.previousDir,
+      dir: result.dir,
+      generation: result.generation,
+      drained: result.drained,
+      keysSeeded: seeded,
+      patrolEpoch: swapInfo.epoch,
+    };
+    return {
+      ok: true,
+      replica: "B",
+      swapped: true,
+      oldDir: result.previousDir,
+      dir: result.dir,
+      generation: result.generation,
+      keysSeeded: seeded,
+      keysQueuedForPatrol: swapInfo.queued,
+      patrolEpoch: swapInfo.epoch,
+      drainedForeground: result.drained,
+      cancelledSlowReads: result.cancelledDelays,
+      ackMs: round2(performance.now() - t0),
+      // The old directory is unreferenced and every foreground op on it has
+      // drained (or the swap says otherwise), so it can be moved away now.
+      safeToRemoveOldDir: result.drained,
+    };
+  }
+
   async function readObject(key: string, res: ServerResponse): Promise<void> {
     const started = fgMetrics.begin("read");
     let ok = false;
@@ -331,7 +605,11 @@ export async function startService(opts: ServiceOptions = {}): Promise<RunningSe
     try {
       const body = await readJson(req);
       const value = typeof body.value === "string" ? body.value : "";
-      const ack = await store.withKey(key, () => store.writeBothLocked(key, value));
+      // The storage gate lets an online disk swap wait for this write to
+      // finish, so its two replica writes can never straddle the swap.
+      const ack = await store.runForegroundMutation(() =>
+        store.withKey(key, () => store.writeBothLocked(key, value)),
+      );
       ok = true;
       return sendJson(res, 200, {
         key,
@@ -361,10 +639,12 @@ export async function startService(opts: ServiceOptions = {}): Promise<RunningSe
     const started = fgMetrics.begin("write");
     let ok = false;
     try {
-      await store.withKey(key, async () => {
-        await Promise.all([replicaA.remove(key), replicaB.remove(key)]);
-        store.forget(key);
-      });
+      await store.runForegroundMutation(() =>
+        store.withKey(key, async () => {
+          await Promise.all([replicaA.remove(key), replicaB.remove(key)]);
+          store.forget(key);
+        }),
+      );
       ok = true;
       return sendJson(res, 200, { ok: true, key });
     } finally {
@@ -382,6 +662,7 @@ export async function startService(opts: ServiceOptions = {}): Promise<RunningSe
     fgMetrics,
     replicaA,
     replicaB,
+    swapReplicaBDisk,
     close: async () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       if (!opts.dataDir) await rm(dataDir, { recursive: true, force: true });
@@ -404,8 +685,17 @@ function listen(
   });
 }
 
-async function readJson(req: IncomingMessage): Promise<JsonBody> {
-  const chunks: Buffer[] = [];
+/** Read a directory's entries, or null if it cannot be read. */
+async function safeReadDir(dir: string): Promise<string[] | null> {
+  try {
+    return await readdir(dir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    return null;
+  }
+}
+
+async function readJson(req: IncomingMessage): Promise<JsonBody> {  const chunks: Buffer[] = [];
   for await (const chunk of req) chunks.push(Buffer.from(chunk));
   if (chunks.length === 0) return {};
   const text = Buffer.concat(chunks).toString("utf8").trim();
