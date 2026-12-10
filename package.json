@@ -1,0 +1,22 @@
+{
+  "name": "dual-replica-object-service",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Local dual-replica object service with pausable patrol/scrubber",
+  "scripts": {
+    "start": "tsx src/server.ts",
+    "drill": "tsx scripts/drill.ts",
+    "test": "tsx scripts/test.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  }
+}
