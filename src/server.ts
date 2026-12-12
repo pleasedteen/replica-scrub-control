@@ -141,6 +141,9 @@ export async function startService(opts: ServiceOptions = {}): Promise<RunningSe
         };
       });
       const inconsistent = objects.filter((o) => !o.consistent).length;
+      // Primary files with no valid body are held for manual review, not
+      // counted as an inconsistency the patrol is able to fix.
+      const pendingReview = progress.round?.pendingReview ?? [];
 
       // The two situations an on-call operator must tell apart:
       //  - foreground traffic went up: many requests, high rate, short live
@@ -172,6 +175,7 @@ export async function startService(opts: ServiceOptions = {}): Promise<RunningSe
         objects: {
           total: objects.length,
           inconsistent,
+          pendingReview,
           items: objects,
         },
       });

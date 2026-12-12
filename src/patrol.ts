@@ -9,22 +9,48 @@ export type PatrolPhase =
   | "reading-secondary"
   | "verifying"
   | "repairing"
+  | "cleaning"
+  | "pending-review"
   | "waiting"
   | "paused";
+
+/**
+ * A key the patrol left alone because replica A has a file but no valid body.
+ * Its secondary copy is deliberately kept for a human to review.
+ */
+export interface PendingReviewEntry {
+  key: string;
+  since: string;
+  /** Health of the secondary copy as last observed (unknown until confirmed). */
+  secondaryHealth: ReplicaStatus["health"];
+}
 
 export interface RoundState {
   id: number;
   startedAt: string;
   completedAt: string | null;
+  /** Whether the round enumerates A and B when it starts. */
+  discover: boolean;
   keys: string[];
   checked: number;
   verified: number;
   repaired: number;
+  cleaned: number;
   failed: number;
   /** Keys settled by a repair in this round (each counted once). */
   repairedKeys: string[];
   /** Keys whose verification a pause interrupted and that were re-run. */
   resumedKeys: string[];
+  /** Keys whose secondary copy was removed because the primary lacks them. */
+  cleanedKeys: string[];
+  /** Keys with an unreadable primary file, kept in B and awaiting review. */
+  pendingKeys: Set<string>;
+  pendingInfo: Map<string, PendingReviewEntry>;
+}
+
+interface VerifyOutcome {
+  kind: "ok" | "paused" | "pending";
+  secondaryHealth?: ReplicaStatus["health"];
 }
 
 export interface PatrolProgress {
@@ -43,19 +69,32 @@ export interface PatrolProgress {
     checked: number;
     verified: number;
     repaired: number;
+    cleaned: number;
+    pending: number;
     failed: number;
     remaining: number;
     currentKey: string | null;
     repairedKeys: string[];
     resumedKeys: string[];
+    cleanedKeys: string[];
+    /** Keys kept in B for manual review because A's file has no valid body. */
+    pendingReviewKeys: string[];
+    pendingReview: PendingReviewEntry[];
   } | null;
   lastPauseAckMs: number | null;
   lastError: string | null;
 }
 
 /**
- * Online patrol (巡检): verify the secondary replica against the primary and
- * repair it when it is missing or differs.
+ * Online patrol (巡检): reconcile the secondary replica against the primary.
+ *
+ * For every key the round:
+ *  - fills a secondary gap or updates a stale secondary value from the latest
+ *    acknowledged write (or, for keys this process never acknowledged, from A);
+ *  - removes a secondary-only leftover when A has no file for it (an old
+ *    backup's extra key);
+ *  - leaves the secondary untouched and reports the key as pending review when
+ *    A has a file that yields no valid body.
  *
  * Pause contract (what the on-call operator relies on):
  *  - `requestPause()` sets a synchronous flag. Both replicas carry a patrol
@@ -132,11 +171,21 @@ export class Patrol {
             checked: r.checked,
             verified: r.verified,
             repaired: r.repaired,
+            cleaned: r.cleaned,
+            pending: r.pendingKeys.size,
             failed: r.failed,
             remaining: r.keys.length - r.checked,
             currentKey: this.currentKey,
             repairedKeys: [...r.repairedKeys],
             resumedKeys: [...r.resumedKeys],
+            cleanedKeys: [...r.cleanedKeys],
+            // Listed as soon as each key is classified. `remaining` keeps
+            // counting them, so a public view with `remaining === 2` together
+            // with two review keys is exactly "only these keys are left".
+            pendingReviewKeys: [...r.pendingKeys].sort(),
+            pendingReview: [...r.pendingInfo.values()].sort((x, y) =>
+              x.key.localeCompare(y.key),
+            ),
           }
         : null,
       lastPauseAckMs: this.lastPauseAckMs,
@@ -144,25 +193,38 @@ export class Patrol {
     };
   }
 
-  /** Start a round. Returns immediately; progress is polled via `progress()`. */
+  /**
+   * Start a round. Returns immediately; progress is polled via `progress()`.
+   *
+   * Without an explicit key list the round discovers its work from both
+   * replicas plus the catalog, so a secondary restored from an old backup is
+   * fully reconciled against primary A (missing keys filled, stale values
+   * updated, secondary-only leftovers removed).
+   */
   run(keys?: string[]): { accepted: true; roundId: number } {
     if (this.running) throw new Error("a patrol round is already running");
     if (this.pausedFlag) {
       throw new Error("patrol is paused; resume before starting a new round");
     }
+    const discover = keys === undefined;
     const list = keys ?? this.store.keys();
     this.roundSeq += 1;
     const round: RoundState = {
       id: this.roundSeq,
       startedAt: nowIso(),
       completedAt: null,
+      discover,
       keys: [...list],
       checked: 0,
       verified: 0,
       repaired: 0,
+      cleaned: 0,
       failed: 0,
       repairedKeys: [],
       resumedKeys: [],
+      cleanedKeys: [],
+      pendingKeys: new Set(),
+      pendingInfo: new Map(),
     };
     this.round = round;
     this.lastError = null;
@@ -177,6 +239,17 @@ export class Patrol {
   }
 
   private async runRound(round: RoundState): Promise<void> {
+    if (round.discover) {
+      await this.waitWhilePaused();
+      const [primaryKeys, secondaryKeys] = await Promise.all([
+        this.primary.listKeys(),
+        this.secondary.listKeys(),
+      ]);
+      round.keys = [
+        ...new Set([...round.keys, ...primaryKeys, ...secondaryKeys]),
+      ].sort();
+    }
+
     for (const key of round.keys) {
       await this.waitWhilePaused();
       this.currentKey = key;
@@ -190,9 +263,16 @@ export class Patrol {
           continue;
         }
         try {
-          if ((await this.verifyKey(key)) === "paused") {
+          const outcome = await this.verifyKey(key);
+          if (outcome.kind === "paused") {
             interrupted = true;
             await this.waitWhilePaused();
+            continue;
+          }
+          if (outcome.kind === "pending") {
+            // Classified late (e.g. the file became unreadable mid-round).
+            this.notePending(key, outcome.secondaryHealth ?? "unknown");
+            settled = true;
             continue;
           }
           settled = true;
@@ -205,7 +285,49 @@ export class Patrol {
       if (interrupted && !round.resumedKeys.includes(key)) {
         round.resumedKeys.push(key);
       }
-      round.checked += 1;
+      // A pending-review key stays "remaining" until the review phase confirms
+      // it, so the public view keeps showing it alongside the keys still to be
+      // scanned. It is listed for review as soon as it is classified.
+      if (!round.pendingKeys.has(key)) round.checked += 1;
+    }
+
+    if (round.pendingKeys.size > 0) {
+      // Every other key is settled, so these keys are now all that `remaining`
+      // reports. From this point the patrol performs only one confirmation read
+      // per replica per key, so the reads spent after the public view first
+      // shows "only these keys remain" is 2 per key (<= 12 for the two-key
+      // case) — no rescanning of the round.
+      this.phase = "pending-review";
+      const deferred = round.keys.filter((k) => round.pendingKeys.has(k));
+      for (const key of deferred) {
+        await this.waitWhilePaused();
+        this.currentKey = key;
+        let interrupted = false;
+        let settled = false;
+        while (!settled) {
+          if (this.pausedFlag) {
+            interrupted = true;
+            await this.waitWhilePaused();
+            continue;
+          }
+          try {
+            if ((await this.confirmPending(key)) === "paused") {
+              interrupted = true;
+              await this.waitWhilePaused();
+              continue;
+            }
+            settled = true;
+          } catch (err) {
+            this.lastError = `${key}: ${err instanceof Error ? err.message : String(err)}`;
+            round.failed += 1;
+            settled = true;
+          }
+        }
+        if (interrupted && !round.resumedKeys.includes(key)) {
+          round.resumedKeys.push(key);
+        }
+        round.checked += 1;
+      }
     }
 
     this.currentKey = null;
@@ -215,32 +337,61 @@ export class Patrol {
   }
 
   /**
-   * Verify and, if needed, repair one key.
+   * Verify and, if needed, repair one key. Keys whose primary file exists but
+   * yields no value are returned as "pending" and left for the review phase.
    * Returns "paused" if the pause flag was observed before the key settled;
    * the caller re-runs the same key after resume.
    */
-  private async verifyKey(key: string): Promise<"ok" | "paused"> {
-    if (this.pausedFlag) return "paused";
+  private async verifyKey(key: string): Promise<VerifyOutcome> {
+    if (this.pausedFlag) return { kind: "paused" };
     this.phase = "reading-primary";
     const primaryRead = await this.primary.read(key, { origin: "patrol" });
-    if (primaryRead.skipped || this.pausedFlag) return "paused";
+    if (primaryRead.skipped || this.pausedFlag) return { kind: "paused" };
 
     this.phase = "reading-secondary";
     const secondaryRead = await this.secondary.read(key, { origin: "patrol" });
-    if (secondaryRead.skipped || this.pausedFlag) return "paused";
+    if (secondaryRead.skipped || this.pausedFlag) return { kind: "paused" };
 
     this.phase = "verifying";
-    return this.store.withKey(key, async () => {
+    return this.store.withKey(key, async (): Promise<VerifyOutcome> => {
       // A client write may have completed while the slow reads were on the
       // medium. Re-read both replicas under the key lock (where no client
       // write can be half done) and let the catalog decide the reference.
-      if (this.pausedFlag) return "paused" as const;
+      if (this.pausedFlag) return { kind: "paused" };
       const freshA = await this.primary.readDirect(key, "patrol");
-      if (freshA.skipped || this.pausedFlag) return "paused" as const;
+      if (freshA.skipped || this.pausedFlag) return { kind: "paused" };
       const freshB = await this.secondary.readDirect(key, "patrol");
-      if (freshB.skipped || this.pausedFlag) return "paused" as const;
+      if (freshB.skipped || this.pausedFlag) return { kind: "paused" };
+
+      // A has a file but no valid body: keep B exactly as it is and report the
+      // key for manual review. Never overwrite B from a catalog entry here —
+      // the operator must decide which copy is real.
+      if (freshA.exists && !freshA.parsed) {
+        const bStatus = statusOf(freshB, null);
+        this.store.cacheStatus(key, statusOf(freshA, null), bStatus);
+        this.phase = "pending-review";
+        return { kind: "pending", secondaryHealth: bStatus.health };
+      }
 
       const catalog = this.store.latest(key);
+
+      // A has no file and this process never acknowledged the key: it is an
+      // old-backup leftover that exists only in B. Remove it from B.
+      if (!catalog && !freshA.exists && freshB.exists) {
+        this.phase = "cleaning";
+        if (this.pausedFlag) return { kind: "paused" };
+        try {
+          await this.secondary.remove(key, "patrol");
+        } catch (err) {
+          if (err instanceof PatrolHaltedError) return { kind: "paused" };
+          throw err;
+        }
+        this.recordClean(key);
+        this.store.forget(key);
+        this.store.cacheStatus(key, missingStatus(key), missingStatus(key));
+        return { kind: "ok" };
+      }
+
       let target: ReplicaValue | null;
       if (catalog) {
         target = catalogToValue(catalog);
@@ -258,7 +409,7 @@ export class Patrol {
       if (target === null) {
         this.store.cacheStatus(key, statusOf(freshA, null), statusOf(freshB, null));
         this.phase = "verifying";
-        return "ok" as const;
+        return { kind: "ok" };
       }
 
       const aOk = freshA.parsed?.token === target.token;
@@ -269,41 +420,144 @@ export class Patrol {
         const round = this.round;
         if (round) round.verified += 1;
         this.phase = "verifying";
-        return "ok" as const;
+        return { kind: "ok" };
       }
 
       // Repair. Replica writes consult the patrol guard synchronously, so a
       // write is either registered before a pause ack (and drained first) or
       // refused. A refusal means: re-run this key after resume.
       this.phase = "repairing";
-      if (this.pausedFlag) return "paused" as const;
+      if (this.pausedFlag) return { kind: "paused" };
       let wrote = false;
       try {
         if (!aOk) {
           await this.primary.write(key, target, "patrol");
           wrote = true;
         }
-        if (this.pausedFlag) return "paused" as const;
+        if (this.pausedFlag) return { kind: "paused" };
         if (!bOk) {
           await this.secondary.write(key, target, "patrol");
           wrote = true;
         }
       } catch (err) {
-        if (err instanceof PatrolHaltedError) return "paused" as const;
+        if (err instanceof PatrolHaltedError) return { kind: "paused" };
         throw err;
       }
       if (wrote) this.recordRepair(key);
 
-      if (this.pausedFlag) return "paused" as const;
+      if (this.pausedFlag) return { kind: "paused" };
       const finalA = aOk ? freshA : await this.primary.readDirect(key, "patrol");
-      if (finalA.skipped || this.pausedFlag) return "paused" as const;
+      if (finalA.skipped || this.pausedFlag) return { kind: "paused" };
       const finalB = bOk ? freshB : await this.secondary.readDirect(key, "patrol");
-      if (finalB.skipped || this.pausedFlag) return "paused" as const;
+      if (finalB.skipped || this.pausedFlag) return { kind: "paused" };
       this.store.cacheStatus(key, statusOf(finalA, target), statusOf(finalB, target));
 
       this.phase = "verifying";
-      return "ok" as const;
+      return { kind: "ok" };
     });
+  }
+
+  /**
+   * Deferred review check: one read per replica. If A is still unreadable the
+   * secondary is left in place and the key stays in the review list. If an
+   * acknowledged overwrite (or a fixed A) made A readable again, the key is
+   * settled like any other — the latest acknowledged value wins.
+   */
+  private async confirmPending(key: string): Promise<"ok" | "paused"> {
+    if (this.pausedFlag) return "paused";
+    this.phase = "pending-review";
+    return this.store.withKey(key, async (): Promise<"ok" | "paused"> => {
+      if (this.pausedFlag) return "paused";
+      const a = await this.primary.readDirect(key, "patrol");
+      if (a.skipped || this.pausedFlag) return "paused";
+      const b = await this.secondary.readDirect(key, "patrol");
+      if (b.skipped || this.pausedFlag) return "paused";
+
+      if (a.exists && !a.parsed) {
+        const bStatus = statusOf(b, null);
+        this.store.cacheStatus(key, statusOf(a, null), bStatus);
+        this.notePending(key, bStatus.health);
+        return "ok"; // B kept as-is; still awaiting review.
+      }
+
+      const catalog = this.store.latest(key);
+
+      if (!catalog && !a.exists && b.exists) {
+        this.phase = "cleaning";
+        if (this.pausedFlag) return "paused";
+        try {
+          await this.secondary.remove(key, "patrol");
+        } catch (err) {
+          if (err instanceof PatrolHaltedError) return "paused";
+          throw err;
+        }
+        this.recordClean(key);
+        this.store.forget(key);
+        this.store.cacheStatus(key, missingStatus(key), missingStatus(key));
+        this.resolvePending(key);
+        return "ok";
+      }
+
+      let target: ReplicaValue | null;
+      if (catalog) target = catalogToValue(catalog);
+      else {
+        target = a.parsed ?? b.parsed;
+        if (target) this.store.setLatest(key, target);
+      }
+      if (target === null) {
+        this.store.cacheStatus(key, statusOf(a, null), statusOf(b, null));
+        this.resolvePending(key);
+        return "ok";
+      }
+
+      const aOk = a.parsed?.token === target.token;
+      const bOk = b.parsed?.token === target.token;
+      if (aOk && bOk) {
+        this.store.cacheStatus(key, statusOf(a, target), statusOf(b, target));
+        this.resolvePending(key);
+        return "ok";
+      }
+
+      this.phase = "repairing";
+      if (this.pausedFlag) return "paused";
+      try {
+        if (!aOk) await this.primary.write(key, target, "patrol");
+        if (this.pausedFlag) return "paused";
+        if (!bOk) await this.secondary.write(key, target, "patrol");
+      } catch (err) {
+        if (err instanceof PatrolHaltedError) return "paused";
+        throw err;
+      }
+      this.recordRepair(key);
+      this.store.cacheStatus(
+        key,
+        matchStatus(target),
+        matchStatus(target),
+      );
+      this.resolvePending(key);
+      return "ok";
+    });
+  }
+
+  private notePending(key: string, secondaryHealth: ReplicaStatus["health"]): void {
+    const round = this.round;
+    if (!round) return;
+    round.pendingKeys.add(key);
+    const existing = round.pendingInfo.get(key);
+    if (existing) {
+      if (secondaryHealth !== "unknown") existing.secondaryHealth = secondaryHealth;
+      return;
+    }
+    round.pendingInfo.set(key, {
+      key,
+      since: nowIso(),
+      secondaryHealth,
+    });
+  }
+
+  private resolvePending(key: string): void {
+    this.round?.pendingKeys.delete(key);
+    this.round?.pendingInfo.delete(key);
   }
 
   /** Count a key as repaired once per round, even if the round re-runs it. */
@@ -312,6 +566,14 @@ export class Patrol {
     if (!round || round.repairedKeys.includes(key)) return;
     round.repairedKeys.push(key);
     round.repaired += 1;
+  }
+
+  /** Count a secondary-only leftover removed from B once per round. */
+  private recordClean(key: string): void {
+    const round = this.round;
+    if (!round || round.cleanedKeys.includes(key)) return;
+    round.cleanedKeys.push(key);
+    round.cleaned += 1;
   }
 
   // ---------------------------------------------------------------------
@@ -377,6 +639,14 @@ function catalogToValue(c: CatalogEntry): ReplicaValue {
     writtenAt: c.writtenAt,
     body: c.body,
   };
+}
+
+function matchStatus(v: ReplicaValue): ReplicaStatus {
+  return { health: "match", version: v.version, token: v.token, writtenAt: v.writtenAt };
+}
+
+function missingStatus(_key: string): ReplicaStatus {
+  return { health: "missing", version: null, token: null, writtenAt: null };
 }
 
 function statusOf(r: ReplicaReadResult, target: ReplicaValue | null): ReplicaStatus {

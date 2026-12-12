@@ -283,6 +283,240 @@ async function main(): Promise<void> {
     }
   });
 
+  // -------------------------------------------------------------------
+  // Restoring the secondary from an old backup, then a full round.
+  // -------------------------------------------------------------------
+
+  await test("discovered round fills B's gaps, updates stale B, drops B-only leftovers", async () => {
+    const r = await rig();
+    try {
+      // A has keep/stale; the old backup B has stale (older), orphan-only,
+      // and lacks "missing".
+      const keep = await write(r, "keep", "k");
+      const staleV1 = await write(r, "stale", "one");
+      await r.b.writeRaw(
+        "stale",
+        JSON.stringify({ ...staleV1, body: "old-backup" }),
+      );
+      // A newer acknowledged write for "stale"; simulate it only ever reached
+      // A by writing directly through the store-less replica path.
+      await r.a.writeRaw(
+        "stale",
+        JSON.stringify({
+          version: 2,
+          token: "newer-token",
+          writtenAt: new Date().toISOString(),
+          body: "two",
+        }),
+      );
+      await r.b.writeRaw(
+        "orphan-only",
+        JSON.stringify({
+          version: 1,
+          token: "ghost",
+          writtenAt: new Date().toISOString(),
+          body: "ghost",
+        }),
+      );
+      // "missing" exists in A but not B, and is unknown to the catalog.
+      await r.a.writeRaw(
+        "missing",
+        JSON.stringify({
+          version: 1,
+          token: "a-only",
+          writtenAt: new Date().toISOString(),
+          body: "a-only",
+        }),
+      );
+
+      const { roundId } = r.patrol.run(); // discovery mode
+      await waitRound(r, roundId);
+
+      const bKeep = await r.b.readDirect("keep", "foreground");
+      const bMissing = await r.b.readDirect("missing", "foreground");
+      const bOrphan = await r.b.readDirect("orphan-only", "foreground");
+      const bStale = await r.b.readDirect("stale", "foreground");
+      assert.equal(bKeep.parsed?.token, keep.token);
+      assert.equal(bMissing.parsed?.token, "a-only");
+      assert.equal(bOrphan.exists, false, "B-only leftover must be removed");
+      // The catalog wins over a stale/out-of-band newer file on A.
+      assert.equal(bStale.parsed?.token, staleV1.token);
+
+      const p = r.patrol.progress();
+      assert.ok(p.round?.cleanedKeys.includes("orphan-only"));
+      assert.equal(p.round?.cleaned, 1);
+      assert.equal(p.round?.failed, 0);
+    } finally {
+      await r.close();
+    }
+  });
+
+  await test("unreadable primary body: B is kept and the key is listed for review", async () => {
+    const r = await rig();
+    try {
+      const good = await write(r, "good", "g");
+      const reviewed = await write(r, "review", "b-value");
+      // A's file for "review" is present but not a valid value.
+      await r.a.writeRaw("review", "*** unreadable primary ***");
+      const { roundId } = r.patrol.run(["good", "review"]);
+      await waitRound(r, roundId);
+
+      // B keeps its previous acknowledged copy; the key is listed.
+      const b = await r.b.readDirect("review", "foreground");
+      assert.equal(b.exists, true);
+      assert.equal(b.parsed?.token, reviewed.token);
+      assert.equal(b.parsed?.body, "b-value");
+      const p = r.patrol.progress();
+      assert.deepEqual(p.round?.pendingReviewKeys, ["review"]);
+      assert.equal(p.round?.pendingReview?.[0]?.key, "review");
+      assert.equal(p.round?.failed, 0);
+      // Other keys still processed normally.
+      assert.equal(p.state, "completed");
+      assert.equal(p.round?.verified, 1);
+      const bGood = await r.b.readDirect("good", "foreground");
+      assert.equal(bGood.parsed?.token, good.token);
+    } finally {
+      await r.close();
+    }
+  });
+
+  await test("an acknowledged overwrite resolves a pending-review key on the next round", async () => {
+    const r = await rig();
+    try {
+      await write(r, "fixme", "b-value");
+      await r.a.writeRaw("fixme", "garbage");
+      const first = r.patrol.run(["fixme"]);
+      await waitRound(r, first.roundId);
+      assert.deepEqual(r.patrol.progress().round?.pendingReviewKeys, ["fixme"]);
+
+      // The client repairs A through the public write path; the replacement
+      // lands on both replicas before the next round.
+      const newer = await write(r, "fixme", "client-fix");
+      const second = r.patrol.run(["fixme"]);
+      await waitRound(r, second.roundId);
+      const a = await r.a.readDirect("fixme", "foreground");
+      const b = await r.b.readDirect("fixme", "foreground");
+      assert.equal(a.parsed?.token, newer.token);
+      assert.equal(b.parsed?.token, newer.token);
+      const p = r.patrol.progress();
+      assert.deepEqual(p.round?.pendingReviewKeys, []);
+    } finally {
+      await r.close();
+    }
+  });
+
+  await test(
+    "256 keys, 2 pending: reads after the public 'only these remain' view are <= 12",
+    async () => {
+      const r = await rig();
+      try {
+        const total = 256;
+        for (let i = 0; i < total; i++) {
+          await write(r, `k${String(i).padStart(3, "0")}`, `v${i}`);
+        }
+        const pendingKeys = ["k010", "k200"];
+        for (const k of pendingKeys) await r.a.writeRaw(k, "unreadable");
+
+        const { roundId } = r.patrol.run();
+        let firstSeen: { reads: number } | null = null;
+        const deadline = Date.now() + 30000;
+        while (Date.now() < deadline) {
+          const p = r.patrol.progress();
+          // First public view in which those two keys are the only ones left.
+          if (
+            p.round &&
+            p.round.remaining === 2 &&
+            p.round.pendingReviewKeys.length === 2
+          ) {
+            const m = r.metrics.snapshot();
+            firstSeen = {
+              reads:
+                m.A.patrol.reads +
+                m.A.patrol.readFailures +
+                m.B.patrol.reads +
+                m.B.patrol.readFailures,
+            };
+            break;
+          }
+          if (p.state === "completed") break;
+          // setImmediate polls faster than a 1 ms timer and catches the short
+          // window between the last scan and the two confirmation reads.
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+        assert.ok(firstSeen, "the public progress never showed only the 2 keys");
+        await waitRound(r, roundId, 30000);
+        const m = r.metrics.snapshot();
+        const after =
+          m.A.patrol.reads +
+          m.A.patrol.readFailures +
+          m.B.patrol.reads +
+          m.B.patrol.readFailures;
+        assert.ok(
+          after - firstSeen.reads <= 12,
+          `patrol reads after first display: ${after - firstSeen.reads}`,
+        );
+        const p = r.patrol.progress();
+        assert.deepEqual(p.round?.pendingReviewKeys.sort(), pendingKeys);
+        assert.equal(p.round?.failed, 0);
+      } finally {
+        await r.close();
+      }
+    },
+  );
+
+  await test(
+    "during pending review, foreground small reads/writes keep succeeding at 20/s",
+    async () => {
+      const r = await rig();
+      try {
+        const pending = await write(r, "pending", "keep-me");
+        await r.a.writeRaw("pending", "unreadable");
+        // Make the confirmation read slow so the review window is observable.
+        r.a.injectReadDelay({ key: "pending", origin: "patrol", ms: 400 });
+        const { roundId } = r.patrol.run(["pending"]);
+
+        let ok = 0;
+        let failed = 0;
+        const ops: Promise<void>[] = [];
+        const until = Date.now() + 1000;
+        while (Date.now() < until) {
+          const issued = Date.now();
+          const key = `fg-${Math.floor((issued - until) / 50)}`;
+          ops.push(
+            (async () => {
+              try {
+                const ack = await write(r, key, "fg");
+                const a = await r.a.readDirect(key, "foreground");
+                const b = await r.b.readDirect(key, "foreground");
+                if (
+                  ack.readback.A.token === ack.token &&
+                  ack.readback.B.token === ack.token &&
+                  a.parsed?.token === ack.token &&
+                  b.parsed?.token === ack.token
+                ) {
+                  ok += 1;
+                } else {
+                  failed += 1;
+                }
+              } catch {
+                failed += 1;
+              }
+            })(),
+          );
+          await sleep(50);
+        }
+        await Promise.all(ops);
+        assert.equal(failed, 0, `${failed} foreground ops failed`);
+        assert.ok(ok >= 15, `only ${ok} foreground ops completed`);
+        await waitRound(r, roundId);
+        const b = await r.b.readDirect("pending", "foreground");
+        assert.equal(b.parsed?.token, pending.token);
+      } finally {
+        await r.close();
+      }
+    },
+  );
+
   console.log("");
   console.log(`tests: ${passed} passed, ${failures.length} failed`);
   if (failures.length > 0) process.exitCode = 1;

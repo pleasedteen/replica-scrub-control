@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile, rename, rm } from "node:fs/promises";
+import { mkdir, readFile, readdir, writeFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { Origin, ReplicaMetrics } from "./metrics.js";
 
@@ -228,8 +228,51 @@ export class Replica {
     await writeFile(this.pathFor(key), raw, "utf8");
   }
 
-  async remove(key: string): Promise<void> {
-    await rm(this.pathFor(key), { force: true });
+  /**
+   * Keys that have a file in this replica, including files whose content is
+   * unreadable or corrupt. Temporary files from an interrupted atomic replace
+   * are ignored.
+   */
+  async listKeys(): Promise<string[]> {
+    let names: string[];
+    try {
+      names = await readdir(this.dir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw err;
+    }
+    const keys: string[] = [];
+    for (const name of names) {
+      // Ignore temp files from an interrupted temp-file+rename.
+      if (/\.tmp-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(name)) {
+        continue;
+      }
+      try {
+        keys.push(decodeURIComponent(name));
+      } catch {
+        // Not a name this replica wrote; leave it alone.
+      }
+    }
+    return keys.sort();
+  }
+
+  async remove(key: string, origin: Origin = "foreground"): Promise<void> {
+    // Patrol removals obey the same gate as patrol writes: either registered
+    // (and drained by the pause ack) or refused before touching the medium.
+    const patrol = origin === "patrol";
+    if (patrol) {
+      if (!this.guardOpen()) throw new PatrolHaltedError();
+      this.patrolWritesPending += 1;
+    }
+    try {
+      await rm(this.pathFor(key), { force: true });
+      this.metrics.onWrite(this.id, origin, true, 0);
+    } catch (err) {
+      this.metrics.onWrite(this.id, origin, false, 0);
+      throw err;
+    } finally {
+      if (patrol) this.patrolWritesPending -= 1;
+    }
   }
 }
 
